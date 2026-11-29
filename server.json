@@ -6,12 +6,12 @@
     "url": "https://github.com/img-src-io/mcp",
     "source": "github"
   },
-  "version": "0.2.5",
+  "version": "0.2.10",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@img-src/mcp-server",
-      "version": "0.2.5",
+      "version": "0.2.10",
       "transport": {
         "type": "stdio"
       },
