@@ -40,17 +40,30 @@ jobs:
           cache: 'pnpm'
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - name: Validate version matches tag
+      # server.json is checked here, before npm publish, so a forgotten bump
+      # fails the release instead of leaving the MCP Registry on an old version.
+      - name: Validate versions match tag
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           PKG_VERSION="$(node -p "require('./package.json').version")"
-          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
-            echo "::error::Tag version ($TAG_VERSION) does not match package.json version ($PKG_VERSION)"
-            exit 1
-          fi
+          SERVER_VERSION="$(jq -r '.version' server.json)"
+          SERVER_PKG_VERSION="$(jq -r '.packages[0].version' server.json)"
+          for pair in "package.json:$PKG_VERSION" "server.json .version:$SERVER_VERSION" "server.json .packages[0].version:$SERVER_PKG_VERSION"; do
+            if [ "${pair##*:}" != "$TAG_VERSION" ]; then
+              echo "::error::Tag version ($TAG_VERSION) does not match ${pair%:*} (${pair##*:})"
+              exit 1
+            fi
+          done
       - run: pnpm publish --access public --no-git-checks
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  registry:
+    needs: publish
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/publish-registry.yml
 
   release:
     needs: publish
