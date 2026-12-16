@@ -227,7 +227,7 @@ Upload ~/Photos/sunset.jpg to img-src as photos/vacation/sunset.jpg
 - `url` (optional): URL of the image to upload
 - `data` (optional): Base64-encoded image data
 - `mimeType` (optional): MIME type of the image (required when using `data`)
-- `target_path` (optional): Target path for organizing the image
+- `target_path` (optional): Folder to store the image in (e.g., `photos/2024`). The filename always comes from the source: the local file name, the last segment of the URL, or `image.<ext>` for `data`.
 
 Note: One of `file_path`, `url`, or `data` must be provided.
 

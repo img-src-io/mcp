@@ -33,6 +33,7 @@ CI matrix: Node.js 20, 22 on ubuntu-latest.
 src/
 ├── index.ts             # Main MCP server implementation
 ├── index.test.ts        # Tests
+├── server.integration.test.ts  # Built server vs a fake API on loopback
 ├── safe-fetch.ts        # SSRF guard and fetch for upload_image `url`
 └── safe-fetch.test.ts   # Tests (real loopback server, faked DNS only)
 ```
@@ -79,7 +80,9 @@ The server requires `IMG_SRC_API_KEY` environment variable:
 
 ## Testing
 
-Uses **Vitest** for testing. Tests mock the MCP SDK and HTTP requests.
+Uses **Vitest** for testing. `index.test.ts` mocks `fetch` and reimplements the handlers, so it cannot catch a mismatch between what a tool sends and what the API reads. `server.integration.test.ts` covers that: it spawns `dist/index.js` over stdio against a fake API on loopback and checks the requests (upload form fields, list query names, reported version). It runs the build, so run `pnpm build` before `pnpm test`; CI already does.
+
+Two such mismatches shipped until 0.2.12: `upload_image` used the last segment of `target_path` as the filename (the API treats `target_path` as a folder, so `photos/2024` stored `photos/2024/2024`), and `list_images` sent `folder=` while the API reads `path=`, so the folder filter was ignored.
 
 ```bash
 pnpm test                    # Run all tests
