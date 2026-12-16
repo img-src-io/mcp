@@ -6,6 +6,7 @@ import {
   BlockedUrlError,
   ResponseTooLargeError,
   createSafeLookup,
+  isAllowedUrl,
   isBlockedAddress,
   safeGet,
 } from "./safe-fetch.js";
@@ -151,5 +152,109 @@ describe("safeGet response handling", () => {
     await expect(
       safeGet(`http://img.test:${String(port)}/big.png`, opts(pinned))
     ).rejects.toBeInstanceOf(ResponseTooLargeError);
+  });
+});
+
+describe("isAllowedUrl (SSRF Protection)", () => {
+  it("should allow valid external URLs", () => {
+    expect(isAllowedUrl("https://example.com/image.jpg").allowed).toBe(true);
+    expect(isAllowedUrl("http://cdn.example.org/photo.png").allowed).toBe(true);
+    expect(isAllowedUrl("https://images.unsplash.com/photo-123").allowed).toBe(true);
+  });
+
+  it("should block localhost URLs", () => {
+    expect(isAllowedUrl("http://localhost/secret").allowed).toBe(false);
+    expect(isAllowedUrl("http://127.0.0.1/admin").allowed).toBe(false);
+    expect(isAllowedUrl("http://0.0.0.0:8080/api").allowed).toBe(false);
+    expect(isAllowedUrl("http://[::1]/internal").allowed).toBe(false);
+  });
+
+  it("should block cloud metadata endpoints", () => {
+    expect(isAllowedUrl("http://169.254.169.254/latest/meta-data/").allowed).toBe(false);
+    expect(isAllowedUrl("http://metadata.google.internal/computeMetadata/").allowed).toBe(false);
+    expect(isAllowedUrl("http://metadata.goog/v1/").allowed).toBe(false);
+  });
+
+  it("should block private network IPs (RFC 1918)", () => {
+    // 10.0.0.0/8
+    expect(isAllowedUrl("http://10.0.0.1/internal").allowed).toBe(false);
+    expect(isAllowedUrl("http://10.255.255.255/secret").allowed).toBe(false);
+
+    // 172.16.0.0/12
+    expect(isAllowedUrl("http://172.16.0.1/admin").allowed).toBe(false);
+    expect(isAllowedUrl("http://172.31.255.255/config").allowed).toBe(false);
+    expect(isAllowedUrl("http://172.15.0.1/image.jpg").allowed).toBe(true); // Not in range
+    expect(isAllowedUrl("http://172.32.0.1/image.jpg").allowed).toBe(true); // Not in range
+
+    // 192.168.0.0/16
+    expect(isAllowedUrl("http://192.168.1.1/router").allowed).toBe(false);
+    expect(isAllowedUrl("http://192.168.0.100/local").allowed).toBe(false);
+  });
+
+  it("should block link-local addresses", () => {
+    expect(isAllowedUrl("http://169.254.1.1/link-local").allowed).toBe(false);
+    expect(isAllowedUrl("http://169.254.100.200/apipa").allowed).toBe(false);
+  });
+
+  it("should block non-http protocols", () => {
+    expect(isAllowedUrl("file:///etc/passwd").allowed).toBe(false);
+    expect(isAllowedUrl("ftp://ftp.example.com/image.jpg").allowed).toBe(false);
+    expect(isAllowedUrl("gopher://evil.com/").allowed).toBe(false);
+  });
+
+  it("should reject invalid URLs", () => {
+    expect(isAllowedUrl("not-a-url").allowed).toBe(false);
+    expect(isAllowedUrl("").allowed).toBe(false);
+    expect(isAllowedUrl("://missing-protocol").allowed).toBe(false);
+  });
+
+  it("should block IPv6 addresses (SSRF via ::ffff: mapping)", () => {
+    expect(isAllowedUrl("http://[::ffff:127.0.0.1]/secret").allowed).toBe(false);
+    expect(isAllowedUrl("http://[::ffff:169.254.169.254]/metadata").allowed).toBe(false);
+    expect(isAllowedUrl("http://[::ffff:10.0.0.1]/internal").allowed).toBe(false);
+    expect(isAllowedUrl("http://[::ffff:192.168.1.1]/admin").allowed).toBe(false);
+  });
+
+  it("should block octal IP representations", () => {
+    // 0177.0.0.1 = 127.0.0.1 in octal
+    expect(isAllowedUrl("http://0177.0.0.1/").allowed).toBe(false);
+    expect(isAllowedUrl("http://00.0.0.0/").allowed).toBe(false);
+    expect(isAllowedUrl("http://012.0.0.1/").allowed).toBe(false);
+  });
+
+  it("should block hex IP representations", () => {
+    // 0x7f.0.0.1 = 127.0.0.1 in hex
+    expect(isAllowedUrl("http://0x7f.0.0.1/").allowed).toBe(false);
+    expect(isAllowedUrl("http://0x7f000001/").allowed).toBe(false);
+    expect(isAllowedUrl("http://0xA9FEA9FE/").allowed).toBe(false); // 169.254.169.254
+  });
+
+  it("should block single decimal IP representations", () => {
+    // 2130706433 = 127.0.0.1 as single decimal
+    expect(isAllowedUrl("http://2130706433/").allowed).toBe(false);
+  });
+
+  it("should block the rest of loopback and other reserved IPv4 ranges", () => {
+    expect(isAllowedUrl("http://127.0.0.2/").allowed).toBe(false);
+    expect(isAllowedUrl("http://127.255.255.254/").allowed).toBe(false);
+    expect(isAllowedUrl("http://0.1.2.3/").allowed).toBe(false);
+    expect(isAllowedUrl("http://100.64.0.1/").allowed).toBe(false);
+    expect(isAllowedUrl("http://224.0.0.1/").allowed).toBe(false);
+    expect(isAllowedUrl("http://255.255.255.255/").allowed).toBe(false);
+  });
+
+  it("should still allow valid domain names starting with numbers", () => {
+    // Domains with numbers are fine as long as they have non-numeric parts
+    expect(isAllowedUrl("https://123.example.com/image.jpg").allowed).toBe(true);
+    expect(isAllowedUrl("https://1password.com/image.jpg").allowed).toBe(true);
+  });
+
+  it("should provide meaningful error reasons", () => {
+    expect(isAllowedUrl("http://localhost/").reason).toBe("Localhost URLs are not allowed");
+    expect(isAllowedUrl("http://10.0.0.1/").reason).toBe("Private network URLs are not allowed");
+    expect(isAllowedUrl("http://169.254.169.254/").reason).toBe(
+      "Cloud metadata endpoints are not allowed"
+    );
+    expect(isAllowedUrl("file:///etc/passwd").reason).toContain("Protocol");
   });
 });

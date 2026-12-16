@@ -31,9 +31,10 @@ CI matrix: Node.js 20, 22 on ubuntu-latest.
 
 ```
 src/
-├── index.ts             # Main MCP server implementation
-├── index.test.ts        # Tests
-├── server.integration.test.ts  # Built server vs a fake API on loopback
+├── index.ts             # Entry point: reads env, connects createServer() to stdio
+├── server.ts            # createServer(): tools, resources, prompts, API client
+├── server.test.ts       # createServer() in-process vs a fake API on loopback
+├── server.integration.test.ts  # Built dist/index.js over stdio vs a fake API
 ├── safe-fetch.ts        # SSRF guard and fetch for upload_image `url`
 └── safe-fetch.test.ts   # Tests (real loopback server, faked DNS only)
 ```
@@ -53,7 +54,7 @@ src/
 |------|-------------|
 | `upload_image` | Upload image from local file or URL |
 | `list_images` | List images in folder with pagination |
-| `search_images` | Search by filename/path |
+| `search_images` | Search by original filename (no offset: the API has none) |
 | `get_image` | Get image metadata by ID |
 | `delete_image` | Delete an image |
 | `get_usage` | View usage statistics |
@@ -80,9 +81,16 @@ The server requires `IMG_SRC_API_KEY` environment variable:
 
 ## Testing
 
-Uses **Vitest** for testing. `index.test.ts` mocks `fetch` and reimplements the handlers, so it cannot catch a mismatch between what a tool sends and what the API reads. `server.integration.test.ts` covers that: it spawns `dist/index.js` over stdio against a fake API on loopback and checks the requests (upload form fields, list query names, reported version). It runs the build, so run `pnpm build` before `pnpm test`; CI already does.
+Uses **Vitest** for testing. Both server test files run the real server against a fake img-src API, an HTTP server on loopback, and check the request each tool sent and the result it returned. Do not mock `fetch` or reimplement a handler in a test: that cannot catch a mismatch between what a tool sends and what the API reads.
+
+- `server.test.ts` calls `createServer()` in-process over `InMemoryTransport`. Its options are the test seams: `timeoutMs` makes the timeout tests take 50 ms, and `imageLookup` pins `upload_image` `url` downloads to the loopback server (the default lookup refuses loopback).
+- `server.integration.test.ts` spawns the built `dist/index.js` over stdio, so it checks the bin, the env wiring and the reported version. Run `pnpm build` before `pnpm test`; CI already does.
+
+`vitest.config.js` limits tests to `src/`, and `pnpm build` uses `tsconfig.build.json`, which leaves the test files out of `dist/`. Before that, vitest ran every test twice (once from `dist/`) and the npm package shipped the compiled tests.
 
 Two such mismatches shipped until 0.2.12: `upload_image` used the last segment of `target_path` as the filename (the API treats `target_path` as a folder, so `photos/2024` stored `photos/2024/2024`), and `list_images` sent `folder=` while the API reads `path=`, so the folder filter was ignored.
+
+Three more were found when `server.test.ts` replaced the mocked tests: `search_images` sent an `offset` the search endpoint never reads; `get_image`, `delete_image` and the image resource put the ID into the path unencoded, so the 16-character ID `../../v1/account` became `DELETE /api/v1/account`; and API errors dropped `retry_after` (429), `details` (400) and `existing_image` (409).
 
 ```bash
 pnpm test                    # Run all tests
