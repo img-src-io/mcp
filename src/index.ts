@@ -17,6 +17,8 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { readFile, stat } from "node:fs/promises";
 import { resolve, extname, basename } from "node:path";
 import { z } from "zod";
+import { BlockedUrlError, ResponseTooLargeError, safeGet } from "./safe-fetch.js";
+import type { SafeResponse } from "./safe-fetch.js";
 
 // =============================================================================
 // Image File Utilities
@@ -79,84 +81,6 @@ const MAX_IMAGE_SIZE = 5 * 1024 * 1024; // 5MB
 // =============================================================================
 // Utilities
 // =============================================================================
-
-/**
- * Check if a URL is safe to fetch (SSRF protection)
- * Blocks internal networks, localhost, and cloud metadata endpoints
- */
-function isAllowedUrl(urlString: string): { allowed: boolean; reason?: string } {
-  let parsed: URL;
-  try {
-    parsed = new URL(urlString);
-  } catch {
-    return { allowed: false, reason: "Invalid URL format" };
-  }
-
-  // Only allow http and https protocols
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { allowed: false, reason: `Protocol '${parsed.protocol}' is not allowed` };
-  }
-
-  const hostname = parsed.hostname.toLowerCase();
-
-  // Block localhost variants
-  const localhostPatterns = [
-    "localhost",
-    "127.0.0.1",
-    "0.0.0.0",
-    "::1",
-    "[::1]",
-  ];
-  if (localhostPatterns.includes(hostname)) {
-    return { allowed: false, reason: "Localhost URLs are not allowed" };
-  }
-
-  // Block cloud metadata endpoints
-  const metadataEndpoints = [
-    "169.254.169.254", // AWS, GCP, Azure metadata
-    "metadata.google.internal",
-    "metadata.goog",
-  ];
-  if (metadataEndpoints.includes(hostname)) {
-    return { allowed: false, reason: "Cloud metadata endpoints are not allowed" };
-  }
-
-  // Block IPv6 addresses (could map to internal IPs via ::ffff: prefix)
-  // e.g., [::ffff:127.0.0.1], [::ffff:169.254.169.254]
-  if (hostname.includes(":")) {
-    return { allowed: false, reason: "IPv6 addresses are not allowed" };
-  }
-
-  // Block non-standard IP representations that could bypass IPv4 checks
-  // Octal: 0177.0.0.1 (leading zeros), Hex: 0x7f.0.0.1, Single decimal: 2130706433
-  if (/^0\d+\./.test(hostname) || /^0x[0-9a-f]/i.test(hostname) || /^\d+$/.test(hostname)) {
-    return { allowed: false, reason: "Numeric IP representations are not allowed" };
-  }
-
-  // Block private IP ranges (RFC 1918)
-  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
-  if (ipv4Match) {
-    const [, a, b] = ipv4Match.map(Number);
-    // 10.0.0.0/8
-    if (a === 10) {
-      return { allowed: false, reason: "Private network URLs are not allowed" };
-    }
-    // 172.16.0.0/12
-    if (a === 172 && b >= 16 && b <= 31) {
-      return { allowed: false, reason: "Private network URLs are not allowed" };
-    }
-    // 192.168.0.0/16
-    if (a === 192 && b === 168) {
-      return { allowed: false, reason: "Private network URLs are not allowed" };
-    }
-    // 169.254.0.0/16 (link-local)
-    if (a === 169 && b === 254) {
-      return { allowed: false, reason: "Link-local URLs are not allowed" };
-    }
-  }
-
-  return { allowed: true };
-}
 
 /**
  * Sanitize filepath to prevent path traversal attacks
@@ -673,33 +597,22 @@ async function handleUploadImage(args: {
       filename = `image.${ext}`;
     }
   } else if (args.url) {
-    // Validate URL before fetching (SSRF protection)
-    const urlCheck = isAllowedUrl(args.url);
-    if (!urlCheck.allowed) {
-      return JSON.stringify({
-        error: {
-          code: "FORBIDDEN_URL",
-          message: `URL not allowed: ${urlCheck.reason ?? "Unknown reason"}`,
-        },
-      });
-    }
-
-    // Fetch the image from the URL with timeout
+    // Fetch the image from the URL with timeout. safeGet refuses private and
+    // reserved addresses, both as URL literals and as DNS results (SSRF).
     const controller = new AbortController();
     const timeoutId = setTimeout(() => {
       controller.abort();
     }, API_TIMEOUT_MS);
+    const fetchOptions = { signal: controller.signal, maxBytes: MAX_IMAGE_SIZE };
 
-    let imageResponse: Response;
+    let imageResponse: SafeResponse;
+    let fetchingRedirect = false;
     try {
-      imageResponse = await fetch(args.url, {
-        signal: controller.signal,
-        redirect: "manual",
-      });
+      imageResponse = await safeGet(args.url, fetchOptions);
 
-      // Handle redirects safely - validate redirect target against SSRF
+      // Handle redirects safely - the redirect target goes through the same guard
       if (imageResponse.status >= 300 && imageResponse.status < 400) {
-        const location = imageResponse.headers.get("location");
+        const location = imageResponse.location;
         if (!location) {
           return JSON.stringify({
             error: {
@@ -709,22 +622,9 @@ async function handleUploadImage(args: {
           });
         }
 
-        const absoluteUrl = new URL(location, args.url).href;
-        const redirectCheck = isAllowedUrl(absoluteUrl);
-        if (!redirectCheck.allowed) {
-          return JSON.stringify({
-            error: {
-              code: "FORBIDDEN_REDIRECT",
-              message: `Redirect target not allowed: ${redirectCheck.reason ?? "Unknown reason"}`,
-            },
-          });
-        }
-
         // Follow one redirect only
-        imageResponse = await fetch(absoluteUrl, {
-          signal: controller.signal,
-          redirect: "manual",
-        });
+        fetchingRedirect = true;
+        imageResponse = await safeGet(new URL(location, args.url).href, fetchOptions);
 
         if (imageResponse.status >= 300 && imageResponse.status < 400) {
           return JSON.stringify({
@@ -736,7 +636,7 @@ async function handleUploadImage(args: {
         }
       }
 
-      if (!imageResponse.ok) {
+      if (imageResponse.status < 200 || imageResponse.status >= 300) {
         return JSON.stringify({
           error: {
             code: "FETCH_FAILED",
@@ -745,6 +645,21 @@ async function handleUploadImage(args: {
         });
       }
     } catch (err: unknown) {
+      if (err instanceof BlockedUrlError) {
+        return JSON.stringify({
+          error: fetchingRedirect
+            ? { code: "FORBIDDEN_REDIRECT", message: `Redirect target not allowed: ${err.message}` }
+            : { code: "FORBIDDEN_URL", message: `URL not allowed: ${err.message}` },
+        });
+      }
+      if (err instanceof ResponseTooLargeError) {
+        return JSON.stringify({
+          error: {
+            code: "IMAGE_TOO_LARGE",
+            message: `Image size (${(err.size / (1024 * 1024)).toFixed(2)} MB) exceeds 5 MB limit`,
+          },
+        });
+      }
       if (err instanceof Error && err.name === "AbortError") {
         return JSON.stringify({
           error: {
@@ -764,21 +679,7 @@ async function handleUploadImage(args: {
       clearTimeout(timeoutId);
     }
 
-    // Check Content-Length before loading full response body into memory
-    const contentLength = imageResponse.headers.get("content-length");
-    if (contentLength) {
-      const size = parseInt(contentLength, 10);
-      if (!isNaN(size) && size > MAX_IMAGE_SIZE) {
-        return JSON.stringify({
-          error: {
-            code: "IMAGE_TOO_LARGE",
-            message: `Image size (${(size / (1024 * 1024)).toFixed(2)} MB) exceeds 5 MB limit`,
-          },
-        });
-      }
-    }
-
-    imageBlob = await imageResponse.blob();
+    imageBlob = new Blob([new Uint8Array(imageResponse.body)], { type: imageResponse.contentType ?? "" });
 
     // Determine filename from URL or target_path
     if (sanitizedFilepath) {

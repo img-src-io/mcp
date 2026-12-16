@@ -31,9 +31,15 @@ CI matrix: Node.js 20, 22 on ubuntu-latest.
 
 ```
 src/
-├── index.ts          # Main MCP server implementation
-└── index.test.ts     # Tests
+├── index.ts             # Main MCP server implementation
+├── index.test.ts        # Tests
+├── safe-fetch.ts        # SSRF guard and fetch for upload_image `url`
+└── safe-fetch.test.ts   # Tests (real loopback server, faked DNS only)
 ```
+
+### SSRF guard (`safe-fetch.ts`)
+
+`upload_image` with `url` fetches through `safeGet`, never global `fetch`. A string check on the URL is not enough: a public name like `127.0.0.1.nip.io` resolves to loopback (the 0.2.10 bypass). `safeGet` passes a `lookup` hook to `http(s).get` that resolves every address and fails the connection if any is private or reserved, so the socket connects only to an address that passed and DNS rebinding has no gap between check and connect. IP literals skip the lookup hook, so `isAllowedUrl` checks them with the same `isBlockedAddress`. Redirect targets go through `safeGet` again. Do not replace this with "resolve, then `fetch()`": `fetch` resolves the name a second time.
 
 ### Key Dependencies
 
