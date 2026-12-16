@@ -14,6 +14,7 @@
 
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { createRequire } from "node:module";
 import { readFile, stat } from "node:fs/promises";
 import { resolve, extname, basename } from "node:path";
 import { z } from "zod";
@@ -75,6 +76,8 @@ function isAllowedImagePath(filePath: string): { allowed: boolean; reason?: stri
 
 const API_URL = process.env.IMG_SRC_API_URL ?? "https://api.img-src.io";
 const API_KEY = process.env.IMG_SRC_API_KEY;
+// dist/index.js and src/index.ts both sit one level below package.json, which npm always ships.
+const { version: PACKAGE_VERSION } = createRequire(import.meta.url)("../package.json") as { version: string };
 const API_TIMEOUT_MS = 30000; // 30 seconds
 const MAX_IMAGE_SIZE = 5 * 1024 * 1024; // 5MB
 
@@ -511,7 +514,7 @@ async function handleUploadImage(args: {
   target_path?: string;
 }): Promise<string> {
   // Sanitize target_path if provided
-  const sanitizedFilepath = args.target_path ? sanitizePath(args.target_path) : undefined;
+  const sanitizedTargetPath = args.target_path ? sanitizePath(args.target_path) : undefined;
 
   let imageBlob: Blob;
   let filename: string;
@@ -568,12 +571,7 @@ async function handleUploadImage(args: {
     const mimeType = getMimeTypeFromPath(absolutePath) ?? "application/octet-stream";
     imageBlob = new Blob([fileBuffer], { type: mimeType });
 
-    // Determine filename from target_path or original file name
-    if (sanitizedFilepath) {
-      filename = sanitizedFilepath.split("/").pop() ?? basename(absolutePath);
-    } else {
-      filename = basename(absolutePath);
-    }
+    filename = basename(absolutePath);
   } else if (args.data) {
     // Handle base64 data upload
     try {
@@ -588,14 +586,8 @@ async function handleUploadImage(args: {
       });
     }
 
-    // Determine filename from target_path or generate one
-    if (sanitizedFilepath) {
-      filename = sanitizedFilepath.split("/").pop() ?? "image";
-    } else {
-      // Generate filename from mime type
-      const ext = args.mimeType?.split("/")[1] ?? "bin";
-      filename = `image.${ext}`;
-    }
+    const ext = args.mimeType?.split("/")[1] ?? "bin";
+    filename = `image.${ext}`;
   } else if (args.url) {
     // Fetch the image from the URL with timeout. safeGet refuses private and
     // reserved addresses, both as URL literals and as DNS results (SSRF).
@@ -681,13 +673,7 @@ async function handleUploadImage(args: {
 
     imageBlob = new Blob([new Uint8Array(imageResponse.body)], { type: imageResponse.contentType ?? "" });
 
-    // Determine filename from URL or target_path
-    if (sanitizedFilepath) {
-      filename = sanitizedFilepath.split("/").pop() ?? "image";
-    } else {
-      const urlPath = new URL(args.url).pathname;
-      filename = urlPath.split("/").pop() ?? "image";
-    }
+    filename = new URL(args.url).pathname.split("/").filter(Boolean).pop() ?? "image";
   } else {
     return JSON.stringify({
       error: {
@@ -710,8 +696,8 @@ async function handleUploadImage(args: {
   // Create form data for upload
   const formData = new FormData();
   formData.append("file", imageBlob, filename);
-  if (sanitizedFilepath) {
-    formData.append("target_path", sanitizedFilepath);
+  if (sanitizedTargetPath) {
+    formData.append("target_path", sanitizedTargetPath);
   }
 
   const result = await apiRequest<UploadResponse>("POST", "/api/v1/images", formData, true);
@@ -736,7 +722,8 @@ async function handleListImages(args: {
   offset?: number;
 }): Promise<string> {
   const params = new URLSearchParams();
-  if (args.folder) params.set("folder", args.folder);
+  // The API names the folder filter `path`.
+  if (args.folder) params.set("path", args.folder);
   if (args.limit) params.set("limit", String(args.limit));
   if (args.offset) params.set("offset", String(args.offset));
 
@@ -961,7 +948,7 @@ async function main() {
   const server = new McpServer(
     {
       name: "img-src-mcp",
-      version: "1.0.0",
+      version: PACKAGE_VERSION,
     },
     {
       capabilities: {
