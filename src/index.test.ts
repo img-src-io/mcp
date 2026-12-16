@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { z } from "zod";
+import { isAllowedUrl } from "./safe-fetch.js";
 
 // Mock fetch globally
 const mockFetch = vi.fn();
@@ -8,60 +9,6 @@ vi.stubGlobal("fetch", mockFetch);
 // =============================================================================
 // Helper Functions (exported from index.ts logic, reimplemented for testing)
 // =============================================================================
-
-function isAllowedUrl(urlString: string): { allowed: boolean; reason?: string } {
-  let parsed: URL;
-  try {
-    parsed = new URL(urlString);
-  } catch {
-    return { allowed: false, reason: "Invalid URL format" };
-  }
-
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { allowed: false, reason: `Protocol '${parsed.protocol}' is not allowed` };
-  }
-
-  const hostname = parsed.hostname.toLowerCase();
-
-  const localhostPatterns = ["localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"];
-  if (localhostPatterns.includes(hostname)) {
-    return { allowed: false, reason: "Localhost URLs are not allowed" };
-  }
-
-  const metadataEndpoints = ["169.254.169.254", "metadata.google.internal", "metadata.goog"];
-  if (metadataEndpoints.includes(hostname)) {
-    return { allowed: false, reason: "Cloud metadata endpoints are not allowed" };
-  }
-
-  // Block IPv6 addresses (could map to internal IPs via ::ffff: prefix)
-  if (hostname.includes(":")) {
-    return { allowed: false, reason: "IPv6 addresses are not allowed" };
-  }
-
-  // Block non-standard IP representations that could bypass IPv4 checks
-  if (/^0\d+\./.test(hostname) || /^0x[0-9a-f]/i.test(hostname) || /^\d+$/.test(hostname)) {
-    return { allowed: false, reason: "Numeric IP representations are not allowed" };
-  }
-
-  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
-  if (ipv4Match) {
-    const [, a, b] = ipv4Match.map(Number);
-    if (a === 10) {
-      return { allowed: false, reason: "Private network URLs are not allowed" };
-    }
-    if (a === 172 && b >= 16 && b <= 31) {
-      return { allowed: false, reason: "Private network URLs are not allowed" };
-    }
-    if (a === 192 && b === 168) {
-      return { allowed: false, reason: "Private network URLs are not allowed" };
-    }
-    if (a === 169 && b === 254) {
-      return { allowed: false, reason: "Link-local URLs are not allowed" };
-    }
-  }
-
-  return { allowed: true };
-}
 
 function sanitizePath(path: string): string {
   // Decode URL-encoded characters first to catch encoded path traversal
@@ -128,6 +75,7 @@ describe("MCP Server", () => {
       expect(isAllowedUrl("http://172.16.0.1/admin").allowed).toBe(false);
       expect(isAllowedUrl("http://172.31.255.255/config").allowed).toBe(false);
       expect(isAllowedUrl("http://172.15.0.1/image.jpg").allowed).toBe(true); // Not in range
+      expect(isAllowedUrl("http://172.32.0.1/image.jpg").allowed).toBe(true); // Not in range
 
       // 192.168.0.0/16
       expect(isAllowedUrl("http://192.168.1.1/router").allowed).toBe(false);
@@ -175,6 +123,15 @@ describe("MCP Server", () => {
     it("should block single decimal IP representations", () => {
       // 2130706433 = 127.0.0.1 as single decimal
       expect(isAllowedUrl("http://2130706433/").allowed).toBe(false);
+    });
+
+    it("should block the rest of loopback and other reserved IPv4 ranges", () => {
+      expect(isAllowedUrl("http://127.0.0.2/").allowed).toBe(false);
+      expect(isAllowedUrl("http://127.255.255.254/").allowed).toBe(false);
+      expect(isAllowedUrl("http://0.1.2.3/").allowed).toBe(false);
+      expect(isAllowedUrl("http://100.64.0.1/").allowed).toBe(false);
+      expect(isAllowedUrl("http://224.0.0.1/").allowed).toBe(false);
+      expect(isAllowedUrl("http://255.255.255.255/").allowed).toBe(false);
     });
 
     it("should still allow valid domain names starting with numbers", () => {
