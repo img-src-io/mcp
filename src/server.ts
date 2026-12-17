@@ -51,6 +51,52 @@ function getMimeTypeFromPath(filePath: string): string | null {
 }
 
 /**
+ * Extensions for MIME types whose subtype is not itself the extension. The API
+ * names the stored file after the uploaded file name, and falls back to its
+ * extension when the bytes carry no signature (TGA), so a `data` upload needs
+ * an extension the API knows (api/src/lib/image-format.ts).
+ */
+const MIME_SUBTYPE_EXTENSIONS: Record<string, string> = {
+  "svg+xml": "svg",
+  "x-icon": "ico",
+  "vnd.microsoft.icon": "ico",
+  "x-ms-bmp": "bmp",
+  "x-tga": "tga",
+  "x-portable-anymap": "pnm",
+  "x-portable-bitmap": "pbm",
+  "x-portable-graymap": "pgm",
+  "x-portable-pixmap": "ppm",
+  "vnd.radiance": "hdr",
+  "x-exr": "exr",
+};
+
+/**
+ * File name extension for a MIME type: the mapped one, else the subtype when
+ * it is a plain token (image/png -> png), else "bin".
+ */
+function extensionForMimeType(mimeType: string): string {
+  const subtype = mimeType.split(";")[0].trim().toLowerCase().split("/")[1] ?? "";
+  return MIME_SUBTYPE_EXTENSIONS[subtype] ?? (/^[a-z0-9]+$/.test(subtype) ? subtype : "bin");
+}
+
+/**
+ * Decode base64 (standard or URL-safe, padding optional, whitespace ignored),
+ * or return null when `data` is not base64 or decodes to nothing.
+ * Buffer.from(x, "base64") never throws: it skips characters it does not
+ * know, so only a round trip shows that nothing was dropped.
+ */
+function decodeBase64(data: string): Buffer | null {
+  const normalized = data
+    .replace(/\s+/g, "")
+    .replace(/-/g, "+")
+    .replace(/_/g, "/")
+    .replace(/={1,2}$/, "");
+  const decoded = Buffer.from(normalized, "base64");
+  const intact = decoded.toString("base64").replace(/=+$/, "") === normalized;
+  return intact && decoded.length > 0 ? decoded : null;
+}
+
+/**
  * Check if file path is a valid image file
  */
 function isAllowedImagePath(filePath: string): { allowed: boolean; reason?: string } {
@@ -75,6 +121,10 @@ function isAllowedImagePath(filePath: string): { allowed: boolean; reason?: stri
 const { version: PACKAGE_VERSION } = createRequire(import.meta.url)("../package.json") as { version: string };
 const API_TIMEOUT_MS = 30000; // 30 seconds
 const MAX_IMAGE_SIZE = 5 * 1024 * 1024; // 5MB
+// The CDN ignores a `w` or `h` above this without an error (cdn/src/index.ts
+// MAX_DIMENSION), so get_cdn_url refuses larger values instead of building a
+// URL that does not resize.
+const MAX_CDN_DIMENSION = 8192;
 
 export interface ServerOptions {
   /** API base URL, e.g. https://api.img-src.io */
@@ -505,14 +555,16 @@ const GetCdnUrlArgsSchema = z.object({
     .number()
     .int()
     .positive()
+    .max(MAX_CDN_DIMENSION)
     .optional()
-    .describe("Resize width in pixels"),
+    .describe(`Resize width in pixels (1-${String(MAX_CDN_DIMENSION)})`),
   height: z
     .number()
     .int()
     .positive()
+    .max(MAX_CDN_DIMENSION)
     .optional()
-    .describe("Resize height in pixels"),
+    .describe(`Resize height in pixels (1-${String(MAX_CDN_DIMENSION)})`),
   fit: z
     .enum(["cover", "contain", "fill", "scale-down"])
     .optional()
@@ -603,20 +655,18 @@ async function handleUploadImage(ctx: Context, args: {
     filename = basename(absolutePath);
   } else if (args.data) {
     // Handle base64 data upload
-    try {
-      const binaryData = Buffer.from(args.data, "base64");
-      imageBlob = new Blob([binaryData], { type: args.mimeType ?? "application/octet-stream" });
-    } catch {
+    const binaryData = decodeBase64(args.data);
+    if (!binaryData) {
       return JSON.stringify({
         error: {
           code: "INVALID_BASE64",
-          message: "Failed to decode base64 data",
+          message: "data is not valid base64. Pass the base64 string alone, without a data: URL prefix.",
         },
       });
     }
+    imageBlob = new Blob([new Uint8Array(binaryData)], { type: args.mimeType ?? "application/octet-stream" });
 
-    const ext = args.mimeType?.split("/")[1] ?? "bin";
-    filename = `image.${ext}`;
+    filename = `image.${extensionForMimeType(args.mimeType ?? "")}`;
   } else if (args.url) {
     // Fetch the image from the URL with timeout. safeGet refuses private and
     // reserved addresses, both as URL literals and as DNS results (SSRF).
@@ -927,10 +977,13 @@ function handleGetCdnUrl(args: {
     });
   }
 
-  // Build the CDN URL with transformation parameters
-  // Handle complex extensions like .tar.gz by only replacing the last extension
+  // Build the CDN URL with transformation parameters. Only a dot in the last
+  // path segment can start an extension (photos/v1.2/beach has none), and only
+  // the last one is replaced (archive.tar.gz -> archive.tar).
   const lastDotIndex = sanitizedFilepath.lastIndexOf(".");
-  const basePath = lastDotIndex > 0 ? sanitizedFilepath.slice(0, lastDotIndex) : sanitizedFilepath;
+  const lastSlashIndex = sanitizedFilepath.lastIndexOf("/");
+  const basePath =
+    lastDotIndex > lastSlashIndex + 1 ? sanitizedFilepath.slice(0, lastDotIndex) : sanitizedFilepath;
   const extension = args.format ?? "webp";
 
   const params = new URLSearchParams();
