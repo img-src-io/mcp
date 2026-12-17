@@ -473,7 +473,10 @@ const SearchImagesArgsSchema = z.object({
     .max(100)
     .optional()
     .describe("Max results to return, newest first (1-100, default: 20)"),
-});
+})
+  // The search API has no offset. Strict, so a caller that passes one (as for
+  // list_images) gets an error instead of the first page again.
+  .strict();
 
 const GetImageArgsSchema = z.object({
   id: z
@@ -1030,7 +1033,8 @@ export function createServer(options: ServerOptions): McpServer {
     {
       description:
         "Search your images by original filename (case-insensitive substring match). " +
-        "Returns the newest matches with their paths and CDN URLs.",
+        "Returns the newest matches with their paths and CDN URLs. " +
+        "There is no pagination: raise limit (up to 100) or narrow the query to see more.",
       inputSchema: SearchImagesArgsSchema,
     },
     async (args) => wrapToolResult(await handleSearchImages(ctx, args))

@@ -609,13 +609,22 @@ describe("search_images", () => {
     respond = (_rec, res) => {
       json(res, 200, found);
     };
-    const r = await call("search_images", { query: "café & co?", limit: 5, offset: 10 });
+    const r = await call("search_images", { query: "café & co?", limit: 5 });
     const { url } = apiRequests()[0];
     expect(url.pathname).toBe("/api/v1/images/search");
     expect([...url.searchParams.keys()].sort()).toEqual(["limit", "q"]);
     expect(url.searchParams.get("q")).toBe("café & co?");
     expect(url.searchParams.get("limit")).toBe("5");
     expect(r.body).toEqual({ success: true, ...found });
+  });
+
+  // The API has no offset. Ignoring one would hand back the first page as if it
+  // were the next, so the schema is strict and the call fails before any request.
+  it("refuses offset and sends nothing", async () => {
+    await connect();
+    const r = await callRaw("search_images", { query: "beach", offset: 20 });
+    expect(r.isError).toBe(true);
+    expect(apiRequests()).toHaveLength(0);
   });
 
   it.each([{ query: "" }, { query: "x".repeat(101) }, {}])("rejects %j", async (args) => {
