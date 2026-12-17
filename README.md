@@ -254,7 +254,9 @@ Search for img-src images containing "beach"
 
 **Parameters:**
 - `query` (required): Text to find in filenames
-- `limit` (optional): Max results (default: 20)
+- `limit` (optional): Max results, 1-100 (default: 20)
+
+Search has no pagination. To see more results, raise `limit` or narrow the query. Passing `offset` is an error.
 
 ### get_image
 
