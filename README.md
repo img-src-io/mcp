@@ -246,38 +246,37 @@ List my img-src images in the photos/vacation folder
 
 ### search_images
 
-Search for images by filename or path.
+Search for images by original filename (case-insensitive substring match). Returns the newest matches.
 
 ```
 Search for img-src images containing "beach"
 ```
 
 **Parameters:**
-- `query` (required): Search query
+- `query` (required): Text to find in filenames
 - `limit` (optional): Max results (default: 20)
-- `offset` (optional): Results to skip
 
 ### get_image
 
 Get detailed metadata for a specific image.
 
 ```
-Get details for my img-src image at photos/vacation/sunset.jpg
+Get details for my img-src image abcdef1234567890
 ```
 
 **Parameters:**
-- `id` (required): Image ID (UUID) or filepath
+- `id` (required): 16-character image ID, as returned by `upload_image`, `list_images` or `search_images`
 
 ### delete_image
 
 Permanently delete an image.
 
 ```
-Delete my img-src image at photos/old/unused.jpg
+Delete my img-src image abcdef1234567890
 ```
 
 **Parameters:**
-- `id` (required): Image ID (UUID) or filepath to delete
+- `id` (required): 16-character image ID to delete
 
 ### get_usage
 
