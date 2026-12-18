@@ -363,6 +363,59 @@ describe("upload_image", () => {
     expect([...new Uint8Array(await file.arrayBuffer())]).toEqual([0xff, 0xd8, 0xff]);
   });
 
+  // The API names the stored file after this name, and falls back to its
+  // extension when the bytes carry no signature (TGA), so it must be a real one.
+  it.each([
+    ["image/svg+xml", "image.svg"],
+    ["image/x-icon", "image.ico"],
+    ["image/vnd.microsoft.icon", "image.ico"],
+    ["image/x-tga", "image.tga"],
+    ["image/x-portable-anymap", "image.pnm"],
+    ["image/vnd.radiance", "image.hdr"],
+    ["image/x-exr", "image.exr"],
+    ["image/png", "image.png"],
+    ["image/jpg", "image.jpg"],
+    ["image/qoi", "image.qoi"],
+    ["IMAGE/PNG; charset=binary", "image.png"],
+    ["application/octet-stream", "image.bin"],
+  ])("data with mimeType %j: file name %j", async (mimeType, name) => {
+    await connect();
+    respond = uploadOk;
+    await call("upload_image", { data: Buffer.from([1, 2, 3]).toString("base64"), mimeType });
+    expect((await uploadedFile(apiRequests()[0])).name).toBe(name);
+  });
+
+  // Node's base64 decoder skips characters it does not know and never throws,
+  // so without a check these would upload a few bytes of garbage.
+  it.each([
+    ["not base64 at all!"],
+    ["data:image/png;base64,AQID"],
+    ["AQID$$$$"],
+    ["AQ=D"],
+    ["AQIDB"],
+  ])("data %j that is not base64: INVALID_BASE64, nothing sent", async (data) => {
+    await connect();
+    respond = uploadOk;
+    const r = await call("upload_image", { data, mimeType: "image/png" });
+    expect(r.isError).toBe(true);
+    expect(r.body.error?.code).toBe("INVALID_BASE64");
+    expect(requests).toEqual([]);
+  });
+
+  it.each([
+    ["AQID", [1, 2, 3]],
+    ["AQI", [1, 2]],
+    ["AQI=", [1, 2]],
+    ["AQ\nID\n", [1, 2, 3]],
+    ["-_-_", [0xfb, 0xff, 0xbf]],
+  ])("data %j decodes to %j", async (data, bytes) => {
+    await connect();
+    respond = uploadOk;
+    const r = await call("upload_image", { data, mimeType: "image/png" });
+    expect(r.body.success).toBe(true);
+    expect([...new Uint8Array(await (await uploadedFile(apiRequests()[0])).arrayBuffer())]).toEqual(bytes);
+  });
+
   it.each([
     ["notes.txt", "INVALID_FILE_TYPE", "Extension '.txt' is not a supported image format"],
     ["README", "INVALID_FILE_TYPE", "File has no extension"],
@@ -804,6 +857,9 @@ describe("get_cdn_url", () => {
   it.each([
     ["archive.tar.gz", "archive.tar.webp"],
     [".hidden", ".hidden.webp"],
+    ["photos/v1.2/beach", "photos/v1.2/beach.webp"],
+    ["photos/v1.2/beach.png", "photos/v1.2/beach.webp"],
+    ["photos/v1.2/.hidden", "photos/v1.2/.hidden.webp"],
     ["../../etc/passwd", "etc/passwd.webp"],
     ["/leading/slash.png", "leading/slash.webp"],
     ["%2e%2e%2fsecret.png", "secret.webp"],
@@ -811,6 +867,12 @@ describe("get_cdn_url", () => {
     await connect();
     const r = await call("get_cdn_url", { username: "alice", filepath });
     expect(r.body.url).toBe(`https://img-src.io/i/alice/${path}`);
+  });
+
+  it("accepts width and height up to the CDN's 8192", async () => {
+    await connect();
+    const r = await call("get_cdn_url", { username: "alice", filepath: "a", width: 8192, height: 8192 });
+    expect(r.body.url).toBe("https://img-src.io/i/alice/a.webp?w=8192&h=8192");
   });
 
   it("strips characters outside [A-Za-z0-9_-] from the username", async () => {
@@ -832,6 +894,10 @@ describe("get_cdn_url", () => {
     { quality: 101 },
     { width: -100 },
     { height: 0 },
+    // The CDN ignores w or h above 8192 without an error, so the URL would
+    // come back at full size.
+    { width: 8193 },
+    { height: 8193 },
     { format: "gif" },
     { filepath: "" },
   ])("rejects %j", async (bad) => {

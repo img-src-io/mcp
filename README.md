@@ -225,8 +225,8 @@ Upload ~/Photos/sunset.jpg to img-src as photos/vacation/sunset.jpg
 **Parameters:**
 - `file_path` (optional): Local file path to upload (recommended for large files)
 - `url` (optional): URL of the image to upload
-- `data` (optional): Base64-encoded image data
-- `mimeType` (optional): MIME type of the image (required when using `data`)
+- `data` (optional): Base64-encoded image data, standard or URL-safe. Anything else, including a `data:` URL prefix, is rejected with `INVALID_BASE64`.
+- `mimeType` (optional): MIME type of the image (required when using `data`). It sets the file name's extension: `image/svg+xml` gives `image.svg`, `image/png` gives `image.png`.
 - `target_path` (optional): Folder to store the image in (e.g., `photos/2024`). The filename always comes from the source: the local file name, the last segment of the URL, or `image.<ext>` for `data`.
 
 Note: One of `file_path`, `url`, or `data` must be provided.
@@ -307,8 +307,8 @@ Generate an img-src CDN URL for john/photos/beach.jpg resized to 800x600
 **Parameters:**
 - `username` (required): Image owner's username
 - `filepath` (required): Image path
-- `width` (optional): Resize width
-- `height` (optional): Resize height
+- `width` (optional): Resize width, 1-8192. The CDN ignores larger values, so the tool rejects them.
+- `height` (optional): Resize height, 1-8192
 - `fit` (optional): cover, contain, fill, scale-down
 - `quality` (optional): 1-100 (default: 80)
 - `format` (optional): webp, avif, jpeg, png, jxl
