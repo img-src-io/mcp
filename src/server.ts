@@ -673,7 +673,10 @@ const GetCdnUrlArgsSchema = z.object({
     .max(50, "preset must be a preset name, 1-50 characters")
     .optional()
     .describe("p:name: apply a saved preset (Pro). Other parameters given here override the preset's values."),
-});
+})
+  // Strict, so a name the tool does not take (`w`, `crop`, `blur_radius`) is an
+  // error instead of being dropped from the URL without a word.
+  .strict();
 
 
 // =============================================================================

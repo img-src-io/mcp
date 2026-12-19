@@ -108,6 +108,7 @@ Three more were found when `server.test.ts` replaced the mocked tests: `search_i
 - `dpr` is rounded to the CDN's 0.25 step before it goes into the URL. A `false` flag is the CDN's default and stays out of the URL.
 - A preset is written first as the bare key `p:<name>`, with the name percent-encoded, because the CDN takes the first `p:` key.
 - `parameters` in the result lists only what the URL carries.
+- The schema is `.strict()`, like `search_images`: a name it does not take (`w`, `crop`) is an error. Without it Zod drops the key and the URL comes back without that transformation.
 
 Change a range only together with the CDN. `server.test.ts` pins each limit from both sides (`accepts the CDN's limit`, `refuses ... with the rule`).
 

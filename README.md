@@ -333,7 +333,7 @@ Make a square crop of john/photos/beach.jpg that keeps the top
 | `lqip` | `lqip=true` | `true`: low-quality placeholder |
 | `preset` | `?p:name` | Saved preset name, 1-50 characters (Pro). The other parameters override its values. |
 
-A `false` flag is the CDN's default and is left out of the URL. The CDN applies the operations in a fixed order: EXIF orientation, `lqip`, `trim`, `aspect_ratio`, resize, `rotate`, `flip`, `grayscale`, `brightness`, `contrast`, `saturation`, `blur`, `sharpen`, `pad`.
+A `false` flag is the CDN's default and is left out of the URL. A parameter name not in this table is an error rather than being dropped. The CDN applies the operations in a fixed order: EXIF orientation, `lqip`, `trim`, `aspect_ratio`, resize, `rotate`, `flip`, `grayscale`, `brightness`, `contrast`, `saturation`, `blur`, `sharpen`, `pad`.
 
 ## Resources
 

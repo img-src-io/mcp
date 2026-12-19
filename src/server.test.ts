@@ -1120,6 +1120,9 @@ describe("get_cdn_url", () => {
     [{ grayscale: "true" }, "expected boolean"],
     [{ preset: "" }, "preset must be a preset name, 1-50 characters"],
     [{ preset: "p".repeat(51) }, "preset must be a preset name, 1-50 characters"],
+    // Names the tool does not take are refused, not dropped from the URL.
+    [{ w: 400 }, 'Unrecognized key: "w"'],
+    [{ crop: "top" }, 'Unrecognized key: "crop"'],
   ])("refuses %j with the rule", async (bad, rule) => {
     await connect();
     const r = await callRaw("get_cdn_url", { username: "alice", filepath: "a", ...bad });
