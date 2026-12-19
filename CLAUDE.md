@@ -124,8 +124,8 @@ The server is published to npm automatically when a git tag is pushed.
 ### Release Process
 
 ```bash
-# 1. Update version in package.json
-# 2. Commit the version bump
+# 1. Update version in package.json and in both version fields of server.json
+# 2. Commit the version bump (through a pull request to main)
 # 3. Tag and push to trigger publish
 git tag v1.0.0
 git push origin v1.0.0
