@@ -298,20 +298,42 @@ What are my img-src account settings?
 
 ### get_cdn_url
 
-Generate a CDN URL with optional image transformations.
+Generate a CDN URL with optional image transformations. The tool takes every transformation the CDN supports and writes it under the CDN's query name (`width` → `w`, `aspect_ratio` → `ar`, `background` → `bg`, `preset` → `?p:name`). It refuses a value outside the CDN's range with the CDN's rule, because the CDN would answer that URL with `400`. The `parameters` it returns list only the values the URL carries.
 
 ```
 Generate an img-src CDN URL for john/photos/beach.jpg resized to 800x600
+Make a square crop of john/photos/beach.jpg that keeps the top
 ```
 
 **Parameters:**
-- `username` (required): Image owner's username
-- `filepath` (required): Image path
-- `width` (optional): Resize width, 1-8192. The CDN ignores larger values, so the tool rejects them.
-- `height` (optional): Resize height, 1-8192
-- `fit` (optional): cover, contain, fill, scale-down
-- `quality` (optional): 1-100 (default: 80)
-- `format` (optional): webp, avif, jpeg, png, jxl
+
+| Parameter | Query | Values |
+|-----------|-------|--------|
+| `username` (required) | path | Image owner's username |
+| `filepath` (required) | path | Image path; any extension is replaced by `format` |
+| `width`, `height` | `w`, `h` | Integer 1-8192. Alone, the other side follows the aspect ratio. |
+| `fit` | `fit` | `contain` (default: fits inside, no padding), `cover` (centered crop), `fill` (stretch), `scale-down` (shrink only) |
+| `quality` | `q` | Integer 1-100 (default 80) |
+| `format` | extension | `webp` (default), `avif` (max 8 megapixels), `jpeg`, `png`, `jxl` |
+| `auto_format` | `auto=format` | `true`: the CDN picks the format from the browser's `Accept` header |
+| `dpr` | `dpr` | 1-3, rounded to 0.25. Multiplies `width` and `height` (max 8192). |
+| `aspect_ratio` | `ar` | `W:H` integers, e.g. `16:9`, at most 1000:1. Alone it reshapes the full image; with `width` or `height` it supplies the other side; with both it is ignored. |
+| `gravity` | `gravity` | `center`, `north`, `south`, `east`, `west`, `ne`, `nw`, `se`, `sw`. Only with `aspect_ratio` and without `width` and `height`; otherwise the tool returns `INVALID_GRAVITY`, as the CDN would answer `400`. |
+| `blur` | `blur` | Gaussian sigma 0.3-10 |
+| `sharpen` | `sharpen` | Sigma 0.1-10 |
+| `rotate` | `rotate` | `90`, `180`, `270` (clockwise) |
+| `flip` | `flip` | `h` (left-right), `v` (top-bottom) |
+| `grayscale` | `grayscale=true` | `true` |
+| `brightness`, `contrast` | same | 0.5-2, 1 = unchanged |
+| `saturation` | `saturation` | 0-2, 0 = grayscale, 1 = unchanged |
+| `trim` | `trim=true` | `true`: remove a uniform border |
+| `pad` | `pad` | Integer 0-1000 pixels, added last |
+| `background` | `bg` | 6-digit hex, e.g. `ffffff`; a leading `#` is dropped |
+| `strip` | `strip=true` | `true`: remove EXIF, XMP and IPTC metadata |
+| `lqip` | `lqip=true` | `true`: low-quality placeholder |
+| `preset` | `?p:name` | Saved preset name, 1-50 characters (Pro). The other parameters override its values. |
+
+A `false` flag is the CDN's default and is left out of the URL. A parameter name not in this table is an error rather than being dropped. The CDN applies the operations in a fixed order: EXIF orientation, `lqip`, `trim`, `aspect_ratio`, resize, `rotate`, `flip`, `grayscale`, `brightness`, `contrast`, `saturation`, `blur`, `sharpen`, `pad`.
 
 ## Resources
 
