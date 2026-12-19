@@ -894,8 +894,7 @@ describe("get_cdn_url", () => {
     { quality: 101 },
     { width: -100 },
     { height: 0 },
-    // The CDN ignores w or h above 8192 without an error, so the URL would
-    // come back at full size.
+    // The CDN answers w or h above 8192 with 400.
     { width: 8193 },
     { height: 8193 },
     { format: "gif" },
@@ -904,6 +903,250 @@ describe("get_cdn_url", () => {
     await connect();
     const r = await callRaw("get_cdn_url", { username: "alice", filepath: "a", ...bad });
     expect(r.isError).toBe(true);
+  });
+
+  it("writes every transformation under the CDN's query name, in a fixed order", async () => {
+    await connect();
+    const r = await call("get_cdn_url", {
+      username: "alice",
+      filepath: "photos/beach",
+      lqip: true,
+      strip: true,
+      background: "#FFAA00",
+      pad: 20,
+      trim: true,
+      saturation: 1.3,
+      contrast: 1.1,
+      brightness: 0.9,
+      grayscale: true,
+      flip: "h",
+      rotate: 90,
+      sharpen: 1,
+      blur: 2.5,
+      dpr: 2,
+      quality: 70,
+      fit: "cover",
+      height: 300,
+      width: 400,
+      auto_format: true,
+      format: "jpeg",
+    });
+    expect(r.body).toEqual({
+      success: true,
+      url:
+        "https://img-src.io/i/alice/photos/beach.jpeg?w=400&h=300&fit=cover&q=70&dpr=2&blur=2.5&sharpen=1" +
+        "&rotate=90&flip=h&grayscale=true&brightness=0.9&contrast=1.1&saturation=1.3&trim=true&pad=20" +
+        "&bg=ffaa00&strip=true&lqip=true&auto=format",
+      parameters: {
+        username: "alice",
+        filepath: "photos/beach",
+        width: 400,
+        height: 300,
+        fit: "cover",
+        quality: 70,
+        dpr: 2,
+        blur: 2.5,
+        sharpen: 1,
+        rotate: 90,
+        flip: "h",
+        grayscale: true,
+        brightness: 0.9,
+        contrast: 1.1,
+        saturation: 1.3,
+        trim: true,
+        pad: 20,
+        background: "ffaa00",
+        strip: true,
+        lqip: true,
+        auto_format: true,
+        format: "jpeg",
+      },
+    });
+  });
+
+  it("leaves false flags out of the URL and the parameters, and keeps zero values", async () => {
+    await connect();
+    const r = await call("get_cdn_url", {
+      username: "alice",
+      filepath: "a",
+      grayscale: false,
+      strip: false,
+      trim: false,
+      lqip: false,
+      auto_format: false,
+      saturation: 0,
+      pad: 0,
+    });
+    expect(r.body).toEqual({
+      success: true,
+      url: "https://img-src.io/i/alice/a.webp?saturation=0&pad=0",
+      parameters: { username: "alice", filepath: "a", saturation: 0, pad: 0, format: "webp" },
+    });
+  });
+
+  it("crops with aspect_ratio and gravity when width and height are left out", async () => {
+    await connect();
+    const r = await call("get_cdn_url", { username: "alice", filepath: "a", aspect_ratio: "1:1", gravity: "north" });
+    expect(r.body).toEqual({
+      success: true,
+      url: "https://img-src.io/i/alice/a.webp?ar=1:1&gravity=north",
+      parameters: { username: "alice", filepath: "a", aspect_ratio: "1:1", gravity: "north", format: "webp" },
+    });
+    expect(new URL(r.body.url as string).searchParams.get("ar")).toBe("1:1");
+  });
+
+  // The CDN uses gravity only for the crop aspect_ratio makes without w or h,
+  // and answers it anywhere else with 400.
+  it.each([
+    { gravity: "north" },
+    { gravity: "north", width: 400 },
+    { gravity: "south", aspect_ratio: "16:9", width: 400 },
+    { gravity: "east", aspect_ratio: "16:9", height: 300 },
+    { gravity: "center", aspect_ratio: "1:1", width: 400, height: 400 },
+  ])("refuses gravity where the CDN would not use it: %j", async (args) => {
+    await connect();
+    const r = await call("get_cdn_url", { username: "alice", filepath: "a", ...args });
+    expect(r.isError).toBe(true);
+    expect(r.body.error).toEqual({
+      code: "INVALID_GRAVITY",
+      message:
+        "gravity only applies together with aspect_ratio and without width or height: it picks the part " +
+        "an aspect_ratio crop keeps. Set aspect_ratio (e.g. '1:1') and leave width and height out, or leave gravity out.",
+    });
+  });
+
+  it.each([
+    [1, "1"],
+    [1.13, "1.25"],
+    [1.5, "1.5"],
+    [2.625, "2.75"],
+    [2.9, "3"],
+    [3, "3"],
+  ])("rounds dpr %j to the CDN's 0.25 step: dpr=%s", async (dpr, written) => {
+    await connect();
+    const r = await call("get_cdn_url", { username: "alice", filepath: "a", width: 400, dpr });
+    expect(r.body.url).toBe(`https://img-src.io/i/alice/a.webp?w=400&dpr=${written}`);
+    expect((r.body.parameters as Record<string, unknown>).dpr).toBe(Number(written));
+  });
+
+  it("puts a preset first as the bare key p:name, before the values that override it", async () => {
+    await connect();
+    const r = await call("get_cdn_url", { username: "alice", filepath: "a", preset: "thumbnail", quality: 95 });
+    expect(r.body).toEqual({
+      success: true,
+      url: "https://img-src.io/i/alice/a.webp?p:thumbnail&q=95",
+      parameters: { username: "alice", filepath: "a", preset: "thumbnail", quality: 95, format: "webp" },
+    });
+    // How the CDN finds it: the first query key that starts with "p:".
+    const keys = [...new URL(r.body.url as string).searchParams.keys()];
+    expect(keys[0]).toBe("p:thumbnail");
+  });
+
+  it("encodes a preset name so it cannot add query parameters", async () => {
+    await connect();
+    const r = await call("get_cdn_url", { username: "alice", filepath: "a", preset: "hero&w=9000#x" });
+    expect(r.body.url).toBe("https://img-src.io/i/alice/a.webp?p:hero%26w%3D9000%23x");
+    const params = new URL(r.body.url as string).searchParams;
+    expect([...params.keys()]).toEqual(["p:hero&w=9000#x"]);
+  });
+
+  it.each([
+    { width: 1, height: 1 },
+    { quality: 1 },
+    { quality: 100 },
+    { dpr: 1 },
+    { dpr: 3 },
+    { blur: 0.3 },
+    { blur: 10 },
+    { sharpen: 0.1 },
+    { sharpen: 10 },
+    { rotate: 180 },
+    { rotate: 270 },
+    { flip: "v" },
+    { brightness: 0.5 },
+    { brightness: 2 },
+    { contrast: 0.5 },
+    { contrast: 2 },
+    { saturation: 2 },
+    { pad: 1000 },
+    { aspect_ratio: "1000:1" },
+    { aspect_ratio: "1:1000" },
+    { background: "000000" },
+    { preset: "p".repeat(50) },
+  ])("accepts the CDN's limit %j", async (ok) => {
+    await connect();
+    const r = await call("get_cdn_url", { username: "alice", filepath: "a", ...ok });
+    expect(r.isError).toBe(false);
+    expect(r.body.success).toBe(true);
+  });
+
+  // Each value the CDN would answer with 400 is refused with the CDN's rule.
+  it.each([
+    [{ width: 1.5 }, "width must be an integer 1-8192 (pixels)"],
+    [{ width: 8193 }, "width must be an integer 1-8192 (pixels)"],
+    [{ height: 0 }, "height must be an integer 1-8192 (pixels)"],
+    [{ quality: 101 }, "quality must be an integer 1-100"],
+    [{ quality: 0.8 }, "quality must be an integer 1-100"],
+    [{ dpr: 0.5 }, "dpr must be 1-3"],
+    [{ dpr: 3.5 }, "dpr must be 1-3"],
+    [{ blur: 0.2 }, "blur must be 0.3-10 (sigma)"],
+    [{ blur: 50 }, "blur must be 0.3-10 (sigma)"],
+    [{ sharpen: 0.05 }, "sharpen must be 0.1-10 (sigma)"],
+    [{ sharpen: 15 }, "sharpen must be 0.1-10 (sigma)"],
+    [{ rotate: 45 }, "rotate must be 90, 180 or 270 (degrees clockwise)"],
+    [{ rotate: 0 }, "rotate must be 90, 180 or 270 (degrees clockwise)"],
+    [{ rotate: 360 }, "rotate must be 90, 180 or 270 (degrees clockwise)"],
+    [{ flip: "both" }, "flip must be h (left-right) or v (top-bottom)"],
+    [{ flip: "horizontal" }, "flip must be h (left-right) or v (top-bottom)"],
+    [{ brightness: 0.4 }, "brightness must be 0.5-2 (1 = unchanged)"],
+    [{ brightness: 2.1 }, "brightness must be 0.5-2 (1 = unchanged)"],
+    [{ contrast: 0.4 }, "contrast must be 0.5-2 (1 = unchanged)"],
+    [{ contrast: 3 }, "contrast must be 0.5-2 (1 = unchanged)"],
+    [{ saturation: -0.1 }, "saturation must be 0-2 (0 = grayscale, 1 = unchanged)"],
+    [{ saturation: 2.1 }, "saturation must be 0-2 (0 = grayscale, 1 = unchanged)"],
+    [{ pad: -1 }, "pad must be an integer 0-1000 (pixels)"],
+    [{ pad: 1001 }, "pad must be an integer 0-1000 (pixels)"],
+    [{ pad: 2.5 }, "pad must be an integer 0-1000 (pixels)"],
+    [{ aspect_ratio: "16/9" }, "aspect_ratio must be two positive integers as width:height"],
+    [{ aspect_ratio: "1.5:1" }, "aspect_ratio must be two positive integers as width:height"],
+    [{ aspect_ratio: "0:1" }, "aspect_ratio values must be positive integers"],
+    [{ aspect_ratio: "1:0" }, "aspect_ratio values must be positive integers"],
+    [{ aspect_ratio: "1001:1" }, "aspect_ratio '1001:1' is too extreme. Maximum ratio is 1000:1"],
+    [{ aspect_ratio: "1:1001" }, "aspect_ratio '1:1001' is too extreme. Maximum ratio is 1000:1"],
+    [{ gravity: "top", aspect_ratio: "1:1" }, "gravity must be one of center, north, south, east, west, ne, nw, se, sw"],
+    [{ background: "fff" }, "background must be a 6-digit hex color"],
+    [{ background: "white" }, "background must be a 6-digit hex color"],
+    [{ background: "gg0000" }, "background must be a 6-digit hex color"],
+    [{ grayscale: "true" }, "expected boolean"],
+    [{ preset: "" }, "preset must be a preset name, 1-50 characters"],
+    [{ preset: "p".repeat(51) }, "preset must be a preset name, 1-50 characters"],
+  ])("refuses %j with the rule", async (bad, rule) => {
+    await connect();
+    const r = await callRaw("get_cdn_url", { username: "alice", filepath: "a", ...bad });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain(rule);
+  });
+
+  it("describes each parameter in one line, with its query name and range", async () => {
+    const c = await connect();
+    const { tools } = await c.listTools();
+    const tool = tools.find((t) => t.name === "get_cdn_url");
+    const properties = (tool?.inputSchema.properties ?? {}) as Record<string, { description?: string }>;
+    expect(Object.keys(properties).sort()).toEqual([
+      "aspect_ratio", "auto_format", "background", "blur", "brightness", "contrast", "dpr", "filepath", "fit",
+      "flip", "format", "gravity", "grayscale", "height", "lqip", "pad", "preset", "quality", "rotate",
+      "saturation", "sharpen", "strip", "trim", "username", "width",
+    ]);
+    for (const [name, schema] of Object.entries(properties)) {
+      expect(schema.description, name).toBeTruthy();
+      expect(schema.description, name).not.toContain("\n");
+    }
+    expect(properties.aspect_ratio.description).toMatch(/^ar: /);
+    expect(properties.background.description).toMatch(/^bg: /);
+    expect(properties.preset.description).toMatch(/^p:name: /);
+    expect(tool?.description).toContain("fit defaults to contain");
+    expect(tool?.description).toContain("lqip, trim, aspect_ratio, resize, rotate, flip");
+    expect(tool?.description).toContain("400");
   });
 });
 

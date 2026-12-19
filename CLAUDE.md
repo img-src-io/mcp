@@ -59,7 +59,7 @@ src/
 | `delete_image` | Delete an image |
 | `get_usage` | View usage statistics |
 | `get_settings` | Get account settings |
-| `get_cdn_url` | Generate CDN URL with transformations |
+| `get_cdn_url` | Generate a CDN URL with any transformation the CDN supports |
 
 ### Configuration
 
@@ -97,7 +97,19 @@ Three more were found when `server.test.ts` replaced the mocked tests: `search_i
 - `get_cdn_url` took a dot in a folder name as the extension, so `photos.2024/beach` produced a broken URL. Only a dot after the last `/` counts.
 - `upload_image` `data` that was not valid base64 decoded to garbage and was uploaded. It must round-trip, or the tool returns `INVALID_BASE64`.
 - `data` uploads are named `image.<ext>` from `mimeType` through `extensionForMimeType` (`svg+xml` → `svg`, `x-tga` → `tga`, unknown → `bin`). The API names the stored file after this name and falls back to its extension when the bytes carry no signature (TGA), so `image.svg+xml` broke both.
-- `width` and `height` above 8192 are rejected, not clamped. The CDN ignores a `w` or `h` above its `MAX_DIMENSION` (8192) with no error, so the URL would not resize. Change `MAX_CDN_DIMENSION` only together with the CDN.
+- `width` and `height` above 8192 are rejected, not clamped. The CDN then ignored a `w` or `h` above its `MAX_DIMENSION` (8192) with no error, so the URL would not resize; it now answers `400`. Change `MAX_CDN_DIMENSION` only together with the CDN.
+
+### get_cdn_url mirrors the CDN's URL parser
+
+`get_cdn_url` takes every transformation the CDN reads (width, height, fit, quality, format, auto_format, dpr, aspect_ratio, gravity, blur, sharpen, rotate, flip, grayscale, brightness, contrast, saturation, trim, pad, background, strip, lqip, preset) and writes each under the CDN's query name (`w`, `h`, `q`, `ar`, `bg`, `auto=format`, `?p:name`). The CDN answers a bad value of any of them with `400` and a hint instead of ignoring it, so the tool refuses the same values with the same rule:
+
+- Ranges live in the Zod schema (`cdnNumber`/`cdnInteger` and the `MAX_CDN_*` constants), so they reach the client's JSON Schema. `aspect_ratio` must be `W:H` integers no more extreme than 1000:1.
+- `gravity` only works with `aspect_ratio` and without `width` and `height`. Anywhere else the CDN answers `400`, and the tool returns `INVALID_GRAVITY`. The tool applies this with a preset too, although a preset could supply the `ar` and the CDN would then accept the URL.
+- `dpr` is rounded to the CDN's 0.25 step before it goes into the URL. A `false` flag is the CDN's default and stays out of the URL.
+- A preset is written first as the bare key `p:<name>`, with the name percent-encoded, because the CDN takes the first `p:` key.
+- `parameters` in the result lists only what the URL carries.
+
+Change a range only together with the CDN. `server.test.ts` pins each limit from both sides (`accepts the CDN's limit`, `refuses ... with the rule`).
 
 ```bash
 pnpm test                    # Run all tests

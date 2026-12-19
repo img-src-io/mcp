@@ -121,10 +121,16 @@ function isAllowedImagePath(filePath: string): { allowed: boolean; reason?: stri
 const { version: PACKAGE_VERSION } = createRequire(import.meta.url)("../package.json") as { version: string };
 const API_TIMEOUT_MS = 30000; // 30 seconds
 const MAX_IMAGE_SIZE = 5 * 1024 * 1024; // 5MB
-// The CDN ignores a `w` or `h` above this without an error (cdn/src/index.ts
-// MAX_DIMENSION), so get_cdn_url refuses larger values instead of building a
-// URL that does not resize.
+// get_cdn_url accepts exactly what the CDN's URL parser accepts. The CDN
+// answers any other value of these parameters with 400, so a value outside
+// these ranges is refused here with the same rule instead of building a URL
+// that fails. Change them only together with the CDN.
 const MAX_CDN_DIMENSION = 8192;
+const MAX_CDN_PAD = 1000;
+const MAX_CDN_ASPECT_RATIO = 1000;
+const CDN_DPR_STEP = 0.25;
+const CDN_GRAVITY_VALUES = ["center", "north", "south", "east", "west", "ne", "nw", "se", "sw"] as const;
+const CDN_ROTATE_VALUES = [90, 180, 270] as const;
 
 export interface ServerOptions {
   /** API base URL, e.g. https://api.img-src.io */
@@ -542,6 +548,30 @@ const DeleteImageArgsSchema = z.object({
     .describe("Image ID to delete: the 16-character `id` returned by upload_image, list_images or search_images. This permanently removes the image and all its paths."),
 });
 
+/** A number in [lo, hi]; out of range, the error states the rule as the CDN's 400 does. */
+function cdnNumber(name: string, lo: number, hi: number, unit: string) {
+  const rule = `${name} must be ${String(lo)}-${String(hi)}${unit}`;
+  return z.number({ error: rule }).min(lo, rule).max(hi, rule);
+}
+
+function cdnInteger(name: string, lo: number, hi: number, unit: string) {
+  const rule = `${name} must be an integer ${String(lo)}-${String(hi)}${unit}`;
+  return z.number({ error: rule }).int(rule).min(lo, rule).max(hi, rule);
+}
+
+const ASPECT_RATIO_PATTERN = /^\d+:\d+$/;
+
+/** Problem with a W:H ratio that matches ASPECT_RATIO_PATTERN, in the CDN's words, or null. */
+function aspectRatioProblem(value: string): string | null {
+  const [w, h] = value.split(":").map(Number);
+  if (!(w > 0) || !(h > 0)) return "aspect_ratio values must be positive integers";
+  const ratio = w / h;
+  if (!Number.isFinite(ratio) || ratio < 1 / MAX_CDN_ASPECT_RATIO || ratio > MAX_CDN_ASPECT_RATIO) {
+    return `aspect_ratio '${value}' is too extreme. Maximum ratio is ${String(MAX_CDN_ASPECT_RATIO)}:1`;
+  }
+  return null;
+}
+
 const GetCdnUrlArgsSchema = z.object({
   username: z
     .string()
@@ -551,35 +581,98 @@ const GetCdnUrlArgsSchema = z.object({
     .string()
     .min(1)
     .describe("Image path without extension (e.g., 'blog/photo' for blog/photo.webp)"),
-  width: z
-    .number()
-    .int()
-    .positive()
-    .max(MAX_CDN_DIMENSION)
+  width: cdnInteger("width", 1, MAX_CDN_DIMENSION, " (pixels)")
     .optional()
-    .describe(`Resize width in pixels (1-${String(MAX_CDN_DIMENSION)})`),
-  height: z
-    .number()
-    .int()
-    .positive()
-    .max(MAX_CDN_DIMENSION)
+    .describe(`w: resize width in pixels, 1-${String(MAX_CDN_DIMENSION)}. Alone, the height follows the aspect ratio.`),
+  height: cdnInteger("height", 1, MAX_CDN_DIMENSION, " (pixels)")
     .optional()
-    .describe(`Resize height in pixels (1-${String(MAX_CDN_DIMENSION)})`),
+    .describe(`h: resize height in pixels, 1-${String(MAX_CDN_DIMENSION)}. Alone, the width follows the aspect ratio.`),
   fit: z
-    .enum(["cover", "contain", "fill", "scale-down"])
+    .enum(["cover", "contain", "fill", "scale-down"], { error: "fit must be one of cover, contain, fill, scale-down" })
     .optional()
-    .describe("Resize fit mode: cover (crop), contain (fit), fill (stretch), scale-down (shrink only)"),
-  quality: z
-    .number()
-    .int()
-    .min(1)
-    .max(100)
+    .describe("fit: how width and height apply. contain (default) fits inside, no padding; cover crops to fill, centered; fill stretches; scale-down shrinks only."),
+  quality: cdnInteger("quality", 1, 100, "")
     .optional()
-    .describe("Image quality 1-100 (default: 80)"),
+    .describe("q: output quality 1-100 (default 80)."),
   format: z
-    .enum(["webp", "avif", "jpeg", "png", "jxl"])
+    .enum(["webp", "avif", "jpeg", "png", "jxl"], { error: "format must be one of webp, avif, jpeg, png, jxl" })
     .optional()
-    .describe("Output format (default: webp)"),
+    .describe("Output format, set by the file extension (default webp). AVIF output is capped at 8 megapixels."),
+  auto_format: z
+    .boolean()
+    .optional()
+    .describe("auto=format: true lets the CDN choose the format from the browser's Accept header instead of the extension."),
+  dpr: cdnNumber("dpr", 1, 3, "")
+    .optional()
+    .describe(`dpr: device pixel ratio 1-3, rounded to ${String(CDN_DPR_STEP)}. Multiplies width and height (max ${String(MAX_CDN_DIMENSION)}); no effect without them or a preset that sets them.`),
+  aspect_ratio: z
+    .string()
+    .regex(ASPECT_RATIO_PATTERN, "aspect_ratio must be two positive integers as width:height, e.g. '16:9'")
+    .superRefine((value, ctx) => {
+      // The pattern already reported a malformed value; only a W:H can be judged here.
+      if (!ASPECT_RATIO_PATTERN.test(value)) return;
+      const problem = aspectRatioProblem(value);
+      if (problem) ctx.addIssue({ code: "custom", message: problem });
+    })
+    .optional()
+    .describe("ar: output aspect ratio as W:H integers, e.g. '16:9'. Alone it reshapes the full image (cover crops at gravity); with width or height it supplies the missing one; with both it is ignored."),
+  gravity: z
+    .enum(CDN_GRAVITY_VALUES, { error: `gravity must be one of ${CDN_GRAVITY_VALUES.join(", ")}` })
+    .optional()
+    .describe("gravity: the part an aspect_ratio crop keeps: center (default), north, south, east, west, ne, nw, se, sw. Only with aspect_ratio and without width and height."),
+  blur: cdnNumber("blur", 0.3, 10, " (sigma)")
+    .optional()
+    .describe("blur: Gaussian blur sigma, 0.3-10."),
+  sharpen: cdnNumber("sharpen", 0.1, 10, " (sigma)")
+    .optional()
+    .describe("sharpen: sharpening sigma, 0.1-10."),
+  rotate: z
+    .literal(CDN_ROTATE_VALUES, { error: "rotate must be 90, 180 or 270 (degrees clockwise)" })
+    .optional()
+    .describe("rotate: degrees clockwise, 90, 180 or 270."),
+  flip: z
+    .enum(["h", "v"], { error: "flip must be h (left-right) or v (top-bottom). Use rotate 180 to flip both ways" })
+    .optional()
+    .describe("flip: mirror the image, h (left-right) or v (top-bottom)."),
+  grayscale: z
+    .boolean()
+    .optional()
+    .describe("grayscale: true converts to grayscale."),
+  brightness: cdnNumber("brightness", 0.5, 2, " (1 = unchanged)")
+    .optional()
+    .describe("brightness: 0.5-2, 1 = unchanged."),
+  contrast: cdnNumber("contrast", 0.5, 2, " (1 = unchanged)")
+    .optional()
+    .describe("contrast: 0.5-2, 1 = unchanged."),
+  saturation: cdnNumber("saturation", 0, 2, " (0 = grayscale, 1 = unchanged)")
+    .optional()
+    .describe("saturation: 0-2, 0 = grayscale, 1 = unchanged."),
+  trim: z
+    .boolean()
+    .optional()
+    .describe("trim: true removes a uniform border before resizing."),
+  pad: cdnInteger("pad", 0, MAX_CDN_PAD, " (pixels)")
+    .optional()
+    .describe(`pad: border in pixels on every side, 0-${String(MAX_CDN_PAD)}, added last in the background color.`),
+  background: z
+    .string()
+    .regex(/^#?[0-9a-fA-F]{6}$/, "background must be a 6-digit hex color, e.g. 'ffffff'")
+    .optional()
+    .describe("bg: background color for pad and an aspect_ratio contain, 6-digit hex such as 'ffffff' (default white); a leading # is dropped."),
+  strip: z
+    .boolean()
+    .optional()
+    .describe("strip: true removes EXIF, XMP and IPTC metadata."),
+  lqip: z
+    .boolean()
+    .optional()
+    .describe("lqip: true returns a tiny low-quality placeholder."),
+  preset: z
+    .string()
+    .min(1, "preset must be a preset name, 1-50 characters")
+    .max(50, "preset must be a preset name, 1-50 characters")
+    .optional()
+    .describe("p:name: apply a saved preset (Pro). Other parameters given here override the preset's values."),
 });
 
 
@@ -954,15 +1047,18 @@ async function handleGetSettings(ctx: Context): Promise<string> {
   });
 }
 
-function handleGetCdnUrl(args: {
-  username: string;
-  filepath: string;
-  width?: number;
-  height?: number;
-  fit?: string;
-  quality?: number;
-  format?: string;
-}): string {
+type GetCdnUrlArgs = z.infer<typeof GetCdnUrlArgsSchema>;
+
+/**
+ * Message for the one cross-parameter rule the CDN enforces: gravity steers
+ * only the crop an aspect_ratio makes without width or height, and anywhere
+ * else the CDN answers 400.
+ */
+const GRAVITY_WITHOUT_EFFECT =
+  "gravity only applies together with aspect_ratio and without width or height: it picks the part " +
+  "an aspect_ratio crop keeps. Set aspect_ratio (e.g. '1:1') and leave width and height out, or leave gravity out.";
+
+function handleGetCdnUrl(args: GetCdnUrlArgs): string {
   // Sanitize inputs
   const sanitizedFilepath = sanitizePath(args.filepath);
   const sanitizedUsername = args.username.replace(/[^a-zA-Z0-9_-]/g, "");
@@ -977,6 +1073,11 @@ function handleGetCdnUrl(args: {
     });
   }
 
+  if (args.gravity !== undefined &&
+      (args.aspect_ratio === undefined || args.width !== undefined || args.height !== undefined)) {
+    return JSON.stringify({ error: { code: "INVALID_GRAVITY", message: GRAVITY_WITHOUT_EFFECT } });
+  }
+
   // Build the CDN URL with transformation parameters. Only a dot in the last
   // path segment can start an extension (photos/v1.2/beach has none), and only
   // the last one is replaced (archive.tar.gz -> archive.tar).
@@ -986,14 +1087,51 @@ function handleGetCdnUrl(args: {
     lastDotIndex > lastSlashIndex + 1 ? sanitizedFilepath.slice(0, lastDotIndex) : sanitizedFilepath;
   const extension = args.format ?? "webp";
 
-  const params = new URLSearchParams();
-  if (args.width) params.set("w", String(args.width));
-  if (args.height) params.set("h", String(args.height));
-  if (args.fit) params.set("fit", args.fit);
-  if (args.quality) params.set("q", String(args.quality));
+  // The CDN rounds dpr the same way; rounding here keeps the URL canonical.
+  const dpr = args.dpr === undefined ? undefined : Math.round(args.dpr / CDN_DPR_STEP) * CDN_DPR_STEP;
+  const background = args.background?.replace(/^#/, "").toLowerCase();
+  const on = (flag: boolean | undefined) => (flag === true ? true : undefined);
 
-  const queryString = params.toString();
-  const url = `https://img-src.io/i/${sanitizedUsername}/${basePath}.${extension}${queryString ? `?${queryString}` : ""}`;
+  // Each value the URL carries, under the tool's name and the CDN's query
+  // name. A false flag is the CDN's default, so it is left out of both.
+  const carried: [field: string, query: string, value: string | number | boolean | undefined][] = [
+    ["width", "w", args.width],
+    ["height", "h", args.height],
+    ["fit", "fit", args.fit],
+    ["quality", "q", args.quality],
+    ["dpr", "dpr", dpr],
+    ["aspect_ratio", "ar", args.aspect_ratio],
+    ["gravity", "gravity", args.gravity],
+    ["blur", "blur", args.blur],
+    ["sharpen", "sharpen", args.sharpen],
+    ["rotate", "rotate", args.rotate],
+    ["flip", "flip", args.flip],
+    ["grayscale", "grayscale", on(args.grayscale)],
+    ["brightness", "brightness", args.brightness],
+    ["contrast", "contrast", args.contrast],
+    ["saturation", "saturation", args.saturation],
+    ["trim", "trim", on(args.trim)],
+    ["pad", "pad", args.pad],
+    ["background", "bg", background],
+    ["strip", "strip", on(args.strip)],
+    ["lqip", "lqip", on(args.lqip)],
+    ["auto_format", "auto", args.auto_format ? "format" : undefined],
+  ];
+
+  // Written by hand, not with URLSearchParams, so `:` stays readable
+  // (`ar=16:9`, `?p:thumbnail`); a query may carry it unencoded.
+  const encode = (text: string) => encodeURIComponent(text).replace(/%3A/gi, ":");
+  const pairs: string[] = [];
+  const reported: Record<string, string | number | boolean> = {};
+  for (const [field, query, value] of carried) {
+    if (value === undefined) continue;
+    pairs.push(`${query}=${encode(String(value))}`);
+    reported[field] = field === "auto_format" ? true : value;
+  }
+
+  // A preset is the bare key `p:name`. The CDN takes the first `p:` key, so it goes first.
+  const query = [...(args.preset !== undefined ? [`p:${encode(args.preset)}`] : []), ...pairs].join("&");
+  const url = `https://img-src.io/i/${sanitizedUsername}/${basePath}.${extension}${query ? `?${query}` : ""}`;
 
   // Report only what the URL carries. Defaults filled in here would claim a
   // fit or quality the URL never asked for.
@@ -1003,10 +1141,8 @@ function handleGetCdnUrl(args: {
     parameters: {
       username: sanitizedUsername,
       filepath: sanitizedFilepath,
-      width: args.width,
-      height: args.height,
-      fit: args.fit,
-      quality: args.quality,
+      ...(args.preset !== undefined && { preset: args.preset }),
+      ...reported,
       format: extension,
     },
   });
@@ -1143,8 +1279,14 @@ export function createServer(options: ServerOptions): McpServer {
     "get_cdn_url",
     {
       description:
-        "Generate a CDN URL for an image with optional transformations. " +
-        "Supports resizing, format conversion, and quality adjustment.",
+        "Generate an img-src CDN URL for an image with optional transformations. " +
+        "Takes every transformation the CDN supports, under readable names, and writes them as the CDN's " +
+        "query names (width -> w, aspect_ratio -> ar, background -> bg, preset -> p:name). " +
+        "fit defaults to contain, which keeps the aspect ratio and adds no padding; use fit=cover for an exact crop. " +
+        "The CDN applies operations in a fixed order: EXIF orientation, lqip, trim, aspect_ratio, resize, " +
+        "rotate, flip, grayscale, brightness, contrast, saturation, blur, sharpen, pad. " +
+        "Values outside the stated ranges are refused here with the rule; the CDN itself answers a bad value " +
+        "in a URL with 400 and a hint such as 'blur must be 0.3-10 (sigma). Try blur=10.'",
       inputSchema: GetCdnUrlArgsSchema,
     },
     (args) => wrapToolResult(handleGetCdnUrl(args))
