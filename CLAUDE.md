@@ -27,7 +27,7 @@ CI matrix: Node.js 20, 22 on ubuntu-latest.
 
 ## Architecture
 
-### Single-file Structure
+### Source Layout
 
 ```
 src/
@@ -86,18 +86,20 @@ Uses **Vitest** for testing. Both server test files run the real server against 
 - `server.test.ts` calls `createServer()` in-process over `InMemoryTransport`. Its options are the test seams: `timeoutMs` makes the timeout tests take 50 ms, and `imageLookup` pins `upload_image` `url` downloads to the loopback server (the default lookup refuses loopback).
 - `server.integration.test.ts` spawns the built `dist/index.js` over stdio, so it checks the bin, the env wiring and the reported version. Run `pnpm build` before `pnpm test`; CI already does.
 
-`vitest.config.js` limits tests to `src/`, and `pnpm build` uses `tsconfig.build.json`, which leaves the test files out of `dist/`. Before that, vitest ran every test twice (once from `dist/`) and the npm package shipped the compiled tests.
+`vitest.config.js` limits tests to `src/`, and `pnpm build` uses `tsconfig.build.json`, which leaves the test files out of `dist/`. Keep both: without them vitest runs every test twice and the npm package ships the compiled tests.
 
-Two such mismatches shipped until 0.2.12: `upload_image` used the last segment of `target_path` as the filename (the API treats `target_path` as a folder, so `photos/2024` stored `photos/2024/2024`), and `list_images` sent `folder=` while the API reads `path=`, so the folder filter was ignored.
+Send what the API reads:
 
-Three more were found when `server.test.ts` replaced the mocked tests: `search_images` sent an `offset` the search endpoint never reads; `get_image`, `delete_image` and the image resource put the ID into the path unencoded, so the 16-character ID `../../v1/account` became `DELETE /api/v1/account`; and API errors dropped `retry_after` (429), `details` (400) and `existing_image` (409).
+- `target_path` is a folder, `list_images` filters with `path` (not `folder`), and `search_images` has no `offset`; its `.strict()` schema refuses one.
+- IDs are percent-encoded in a path. Unencoded, the ID `../../v1/account` becomes `DELETE /api/v1/account`.
+- API errors keep `retry_after` (429), `details` (400) and `existing_image` (409).
 
-0.2.13 refuses `offset` on `search_images` (`.strict()` schema) instead of ignoring it. 0.2.14 fixed four inputs that produced a wrong result without an error:
+Refuse a bad input instead of returning a wrong result:
 
-- `get_cdn_url` took a dot in a folder name as the extension, so `photos.2024/beach` produced a broken URL. Only a dot after the last `/` counts.
-- `upload_image` `data` that was not valid base64 decoded to garbage and was uploaded. It must round-trip, or the tool returns `INVALID_BASE64`.
-- `data` uploads are named `image.<ext>` from `mimeType` through `extensionForMimeType` (`svg+xml` → `svg`, `x-tga` → `tga`, unknown → `bin`). The API names the stored file after this name and falls back to its extension when the bytes carry no signature (TGA), so `image.svg+xml` broke both.
-- `width` and `height` above 8192 are rejected, not clamped. The CDN then ignored a `w` or `h` above its `MAX_DIMENSION` (8192) with no error, so the URL would not resize; it now answers `400`. Change `MAX_CDN_DIMENSION` only together with the CDN.
+- `get_cdn_url` reads an extension only after the last `/`, so `photos.2024/beach` has none.
+- `upload_image` `data` must round-trip as base64, or the tool returns `INVALID_BASE64`.
+- `data` uploads are named `image.<ext>` through `extensionForMimeType` (`svg+xml` → `svg`, `x-tga` → `tga`, unknown → `bin`), because the API names the stored file after it and needs the extension when the bytes carry no signature (TGA).
+- `width` and `height` above 8192 are rejected, not clamped; the CDN answers `400` there. Change `MAX_CDN_DIMENSION` only together with the CDN.
 
 ### get_cdn_url mirrors the CDN's URL parser
 
